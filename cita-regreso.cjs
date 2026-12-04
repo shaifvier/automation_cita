@@ -5,7 +5,7 @@ const path = require('node:path');
 const { createInterface } = require('node:readline/promises');
 const { setTimeout: pause } = require('node:timers/promises');
 const { intervalMs, retryAfterMs, backoffDelay, cooldownDelay, safeRecord, redact } = require('./lib/core.cjs');
-const { certificateOptions, launchSession } = require('./lib/browser.cjs');
+const { BROWSER_MODES, certificateOptions, launchSession } = require('./lib/browser.cjs');
 const { createPortal, ANY_OFFICE } = require('./lib/portal.cjs');
 const { notifyAll } = require('./lib/notify.cjs');
 const { sendTelegram, telegramStatus } = require('./lib/telegram.cjs');
@@ -13,7 +13,7 @@ const { readContact } = require('./lib/contact.cjs');
 const { captureTelegramScreenshotResult } = require('./lib/screenshot.cjs');
 
 function options(args = process.argv.slice(2)) {
-  const flags = new Set(['--diagnostico', '--red', '--solo-cualquiera', '--certificado', '--una-consulta', '--probar-aviso', '--probar-telegram', '--telegram', '--telegram-screenshot', '--help']);
+  const flags = new Set(['--diagnostico', '--red', '--solo-cualquiera', '--certificado', '--una-consulta', '--probar-aviso', '--probar-telegram', '--telegram', '--telegram-screenshot', '--cambio-navegador', '--observar', '--help']);
   const values = new Set(['--browser', '--pausa', '--desde', '--max-consultas']);
   for (const arg of args) {
     if (!flags.has(arg) && !values.has(arg.split('=')[0])) throw new Error('Opcion desconocida. Usa --help.');
@@ -21,13 +21,14 @@ function options(args = process.argv.slice(2)) {
   }
   const value = name => args.find(arg => arg.startsWith(name + '='))?.slice(name.length + 1);
   const browser = value('--browser') || 'firefox';
-  if (!['firefox', 'chrome', 'seleniumbase'].includes(browser)) throw new Error('Navegador inválido.');
+  if (!BROWSER_MODES.includes(browser)) throw new Error('Navegador inválido.');
   const diagnostic = args.includes('--diagnostico');
   if (args.includes('--telegram-screenshot') && !args.includes('--telegram')) throw new Error('--telegram-screenshot requiere --telegram.');
   const once = args.includes('--una-consulta');
   const maxChecks = once ? 1 : Number(value('--max-consultas') || (diagnostic ? 1 : Infinity));
   if (maxChecks !== Infinity && (!Number.isInteger(maxChecks) || maxChecks < 1)) throw new Error('Número de consultas inválido.');
   return { browser, diagnostic, once, maxChecks, interval: intervalMs(value('--pausa')),
+    switchBrowser: args.includes('--cambio-navegador'), observe: args.includes('--observar'),
     onlyAny: args.includes('--solo-cualquiera') || once || diagnostic,
     certificate: args.includes('--certificado'), trace: args.includes('--red'), telegram: args.includes('--telegram'), telegramScreenshot: args.includes('--telegram-screenshot'),
     resume: value('--desde'), testNotification: args.includes('--probar-aviso'), testTelegram: args.includes('--probar-telegram'), help: args.includes('--help') };
@@ -126,20 +127,24 @@ async function runMonitor(opts, dependencies = {}) {
     if (!opts.diagnostic) { try { await sendNotification(kind, office, details); } catch { /* A notification failure must not stop recovery. */ } }
   };
   const output = dependencies.output || (record => console.log(JSON.stringify(record)));
+  let activeBrowser = opts.browser;
   const report = (state, office = ANY_OFFICE) => output(safeRecord({ time: new Date(now()).toISOString(),
-    browser: opts.browser, authentication: opts.certificate ? 'certificado' : 'sin Cl@ve',
+    browser: activeBrowser, authentication: opts.certificate ? 'certificado' : 'sin Cl@ve',
     office: redact(office, secrets), stage: state.stage, httpStatus: state.httpStatus,
     result: state.result, code: state.code, reason: state.reason, waitSeconds: state.waitSeconds, retryAt: state.retryAt }));
   const contextOptions = opts.certificate ? (dependencies.certificateOptions || certificateOptions)() : {};
-  const session = await (dependencies.launchSession || launchSession)(opts.browser, contextOptions);
+  const launch = dependencies.launchSession || launchSession;
+  let session = await launch(activeBrowser, contextOptions);
   const controller = new AbortController();
   const onInterrupt = () => controller.abort();
   process.once('SIGINT', onInterrupt); process.once('SIGTERM', onInterrupt);
-  session.page?.once('close', onInterrupt); session.browser?.once('disconnected', onInterrupt);
-  const removeStopListeners = () => {
-    process.off('SIGINT', onInterrupt); process.off('SIGTERM', onInterrupt);
-    session.page?.off('close', onInterrupt); session.browser?.off('disconnected', onInterrupt);
+  const listenForSessionClose = current => {
+    current.page?.once('close', onInterrupt); current.browser?.once('disconnected', onInterrupt);
+    return () => {
+      current.page?.off('close', onInterrupt); current.browser?.off('disconnected', onInterrupt);
+    };
   };
+  let removeSessionListeners = listenForSessionClose(session);
   const sleep = dependencies.sleep || (async ms => {
     // Chunk long Retry-After waits to avoid overflowing Node's timer limit.
     while (ms > 0) {
@@ -148,15 +153,9 @@ async function runMonitor(opts, dependencies = {}) {
       ms -= chunk;
     }
   });
-  let portal;
-  try {
-    portal = (dependencies.createPortal || createPortal)(session, { diagnostic: opts.diagnostic,
-      certificate: opts.certificate, identity, sleep, onNavigation: opts.trace ? report : undefined });
-  } catch {
-    removeStopListeners();
-    await session.close();
-    throw new Error('No se pudo preparar el flujo de consulta.');
-  }
+  const preparePortal = current => (dependencies.createPortal || createPortal)(current, { diagnostic: opts.diagnostic,
+    certificate: opts.certificate, identity, sleep, onNavigation: opts.trace ? report : undefined });
+  let portal, input, observer, requestedBrowser;
   const cachePath = path.join(__dirname, 'artifacts', 'sin-tramite.json');
   const excluded = new Set();
   if (!opts.once && !opts.diagnostic) {
@@ -168,11 +167,56 @@ async function runMonitor(opts, dependencies = {}) {
   let delay = 0, failures = 0, sessionRestarts = 0, cleanStreak = 0, interval = opts.interval;
   let queue = [], round = 0, checks = 0, resume = opts.resume;
   try {
+    try { portal = preparePortal(session); }
+    catch { throw new Error('No se pudo preparar el flujo de consulta.'); }
+    if (opts.observe) {
+      observer = await require('./lib/observer.cjs').startObserver(() => session.page);
+      console.log(`Observador local disponible para el PID ${process.pid}.`);
+    }
+    if (opts.switchBrowser) {
+      input = createInterface({ input: dependencies.browserInput || process.stdin, terminal: false });
+      input.on('line', line => {
+        const command = /^browser\s+(\S+)$/.exec(line.trim());
+        if (command && BROWSER_MODES.includes(command[1])) requestedBrowser = command[1];
+      });
+      input.on('error', () => input.close());
+      console.log(`Para cambiar en la próxima consulta escribe browser seguido de ${BROWSER_MODES.join(', ')}.`);
+    }
     while (portal.alive() && !controller.signal.aborted && checks < opts.maxChecks) {
       if (opts.deadline && now() + delay >= opts.deadline) return { checks, result: 'limite de investigacion' };
       if (delay) await sleep(delay);
       if (!portal.alive() || controller.signal.aborted) break;
       let label = queue[0] || ANY_OFFICE;
+      const desired = requestedBrowser;
+      requestedBrowser = undefined;
+      if (desired && desired !== activeBrowser) {
+        let candidate, candidatePortal;
+        try {
+          candidate = await launch(desired, contextOptions);
+          candidatePortal = preparePortal(candidate);
+          if (!candidatePortal.alive()) throw new Error();
+        } catch {
+          if (candidate) await candidate.close().catch(() => {});
+          candidate = undefined;
+          report({ stage: 'monitor', result: 'cambio de navegador fallido', reason: 'browser_switch_failed' }, label);
+        }
+        if (candidate) {
+          if (controller.signal.aborted || !portal.alive()) {
+            await candidate.close().catch(() => {});
+            break;
+          }
+          const previous = session;
+          removeSessionListeners();
+          session = candidate;
+          portal = candidatePortal;
+          activeBrowser = desired;
+          removeSessionListeners = listenForSessionClose(session);
+          await previous.close().catch(() => {});
+          report({ stage: 'monitor', result: 'navegador cambiado' }, label);
+        }
+        if (!portal.alive() || controller.signal.aborted) break;
+        if (opts.deadline && now() >= opts.deadline) return { checks, result: 'limite de investigacion' };
+      }
       let state = await portal.open();
       if (state.result === 'ok') {
         if (!queue.length) {
@@ -252,11 +296,15 @@ async function runMonitor(opts, dependencies = {}) {
     }
     return { checks, result: controller.signal.aborted || !portal.alive() ? 'detenido' : 'completado' };
   } catch (error) {
-    if (controller.signal.aborted || !portal.alive()) return { checks, result: 'detenido' };
+    if (controller.signal.aborted || (portal && !portal.alive())) return { checks, result: 'detenido' };
+    if (!portal) throw error;
     // Exceptions may contain URLs, request bodies or certificate paths.
     throw new Error('Monitor detenido por un fallo interno. No se ha continuado la consulta.');
   } finally {
-    removeStopListeners();
+    input?.close();
+    process.off('SIGINT', onInterrupt); process.off('SIGTERM', onInterrupt);
+    removeSessionListeners();
+    if (observer) await observer.close();
     await session.close();
   }
 }
@@ -264,7 +312,7 @@ async function runMonitor(opts, dependencies = {}) {
 async function main() {
   const opts = options();
   if (opts.help) {
-    console.log('node [--env-file=.env] cita-regreso.cjs [--browser=firefox|chrome|seleniumbase] [--certificado] [--una-consulta] [--diagnostico] [--solo-cualquiera] [--desde=OFICINA] [--pausa=120] [--max-consultas=N] [--red] [--telegram] [--telegram-screenshot] [--probar-aviso] [--probar-telegram]');
+    console.log(`node [--env-file=.env] cita-regreso.cjs [--browser=${BROWSER_MODES.join('|')}] [--cambio-navegador] [--observar] [--certificado] [--una-consulta] [--diagnostico] [--solo-cualquiera] [--desde=OFICINA] [--pausa=120] [--max-consultas=N] [--red] [--telegram] [--telegram-screenshot] [--probar-aviso] [--probar-telegram]`);
     return;
   }
   if (opts.testTelegram) {

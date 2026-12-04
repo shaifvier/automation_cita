@@ -11,7 +11,8 @@
   },
   "dependencies": {
     "node-notifier": "10.0.1",
-    "playwright": "1.65.1"
+    "playwright": "1.65.1",
+    "playwright-core-camofox": "npm:playwright-core@1.62.0"
   },
   "overrides": {
     "node-notifier": {

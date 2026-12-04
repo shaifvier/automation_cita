@@ -1,4 +1,4 @@
-"""Read-only observer for an already-running monitor-owned Chrome.
+"""Read-only observer for an already-running monitor browser.
 
 No navigation, clicks, input, cookies, storage or authentication are changed.
 Only categorical DOM observations are logged. Candidate screenshots are PRIVATE.
@@ -21,43 +21,7 @@ import psutil
 import websockets
 
 MADRID = ZoneInfo('Europe/Madrid')
-SNAPSHOT_JS = r'''(() => {
-  const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-  const t = norm(document.body?.innerText);
-  const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
-  const controls = [...document.querySelectorAll('select,input[type=radio],input[type=date]')].filter(visible);
-  const choices = controls.some(el => {
-    const label = norm([el.id, el.name, el.getAttribute('aria-label'), ...Array.from(el.labels || [], l => l.textContent)].join(' '));
-    const usable = !el.disabled && (el.tagName !== 'SELECT' || [...el.options].some(o => !o.disabled && o.value && !/^(seleccion|despliega|elij|escog)/i.test(norm(o.text).trim())));
-    return usable && !/tramites|provincia|tipo de documento/.test(label) && /oficina|sede|fecha|\bdia\b|hora|\bcitas?\b|calendario/.test(label);
-  });
-  const requestButton = [...document.querySelectorAll('button,input[type=button],input[type=submit]')].filter(visible).some(e => /solicitar cita/.test(norm(e.innerText || e.value)));
-  const applicantForm = !!document.querySelector('#txtIdCitado');
-  const entry = /tramites policia nacional/.test(t) && controls.some(e => e.tagName === 'SELECT');
-  const challengeFrame = [...document.querySelectorAll('iframe[src*=recaptcha],iframe[src*=hcaptcha],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,.h-captcha,.cf-turnstile')].some(visible);
-  const selectionWords = /seleccion(?:a|e|ar)\s+(?:la\s+|una?\s+)?(?:oficina|fecha|dia|hora)|citas? disponibles|calendario/.test(t);
-  const contactForms = [...document.forms].filter(form => {
-    const roles = {phone: 0, email: 0, confirmation: 0};
-    for (const el of [...form.querySelectorAll('input')].filter(el => visible(el) && !el.disabled && !el.readOnly && ['text', 'email', 'tel'].includes(el.type))) {
-      const label = norm([el.id, el.name, el.getAttribute('aria-label'), el.placeholder, ...Array.from(el.labels || [], l => l.textContent)].join(' '));
-      const mail = /e[\s_-]?mail|correo/.test(label), phone = /telefono|movil|phone/.test(label);
-      if (mail && phone) continue;
-      if (mail) roles[/confirm|repet|repit|repeat|verif|(?:email|correo)[\s_-]*(?:dos|2)\b/.test(label) ? 'confirmation' : 'email']++;
-      else if (phone) roles.phone++;
-    }
-    return Object.values(roles).every(count => count === 1);
-  });
-  return {
-    temporary: /se ha producido un error en el sistema[\s,.;:]*por favor[\s,]*intentelo de nuevo/.test(t),
-    expired: /su sesion ha caducado|sesion expirada/.test(t),
-    rejected: /requested url was rejected|request rejected|access denied|too many requests/.test(t),
-    captcha: challengeFrame || /captcha|no soy un robot|verifica que eres humano|verify you are human/.test(t),
-    unavailable: /en este momento no hay citas disponibles/.test(t),
-    applicantForm, entry, requestButton,
-    candidate: ((choices && selectionWords) || contactForms.length === 1) && !entry && !applicantForm && !requestButton,
-    code: (t.match(/no hay citas disponibles\.?\s*(\d{4})\b/) || t.match(/\d{2}:\d{2}:\d{2}(\d{4})\b/) || t.match(/\b(0\d{3})\b\s*cod\. oper/i) || [])[1] || null
-  };
-})()'''
+SNAPSHOT_JS = Path(__file__).with_name('observer_snapshot.js').read_text(encoding='utf-8')
 
 
 def category(state, host):
@@ -152,7 +116,7 @@ class Journal:
 
     def write_report(self):
         lines = ['# Overnight appointment-monitor observations', '',
-            'Barcelona / Autorizacion de regreso / Cualquier oficina / certificate authentication.', '',
+            'Barcelona / Autorizacion de regreso.', '',
             f"Latest observation (Europe/Madrid): **{self.last['observedAtMadrid']}**",
             f"Current browser state: **{self.last['status']}**",
             f"Potential availability events recorded: **{len(self.candidates)}**", '',
@@ -228,10 +192,35 @@ async def observe(port, capture=False, screenshot_path=None):
         return status, state.get('code'), evidence
 
 
+def observe_bridge(metadata, capture=False, screenshot_path=None):
+    endpoint = json.loads(metadata.read_text(encoding='utf-8'))
+    port, token = endpoint['port'], endpoint['token']
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        raise RuntimeError('Invalid local observer port')
+    url = f'http://127.0.0.1:{port}/snapshot' + ('?capture=1' if capture else '')
+    request = urllib.request.Request(url)
+    # Keep the bearer token on loopback and out of any configured HTTP proxy.
+    request.add_unredirected_header('Authorization', f'Bearer {token}')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=10) as response:
+        sample = json.load(response)
+    state, host = sample.get('state'), sample.get('host', '')
+    if not isinstance(state, dict) or not allowed_host(host):
+        return 'no_portal_page', None, None
+    status = category(state, host)
+    evidence = None
+    if capture and status == 'potential_availability' and screenshot_path and sample.get('png'):
+        with suppress(Exception):
+            screenshot_path.write_bytes(base64.b64decode(sample['png'], validate=True))
+            evidence = screenshot_path.name
+    return status, state.get('code'), evidence
+
+
 async def main(args):
     process = psutil.Process(args.monitor_pid)
     creation = process.create_time()
     journal = Journal(args.output, args.monitor_pid)
+    metadata = Path(__file__).resolve().parents[1] / 'artifacts' / f'observer-{args.monitor_pid}.json'
     keep_awake = False
     if sys.platform == 'win32':
         # Scoped execution request, released on exit. No power-plan settings change.
@@ -241,7 +230,10 @@ async def main(args):
             try:
                 filename = journal.directory / ('potential-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '.png')
                 need_evidence = journal.previous != 'potential_availability' or not journal.candidates or not journal.candidates[-1].get('evidence')
-                status, code, evidence = await observe(args.port, capture=need_evidence, screenshot_path=filename)
+                if args.puente:
+                    status, code, evidence = await asyncio.to_thread(observe_bridge, metadata, need_evidence, filename)
+                else:
+                    status, code, evidence = await observe(args.port, capture=need_evidence, screenshot_path=filename)
                 journal.record(status, code, evidence, keep_awake)
             except Exception:
                 # Never persist raw exception messages, target URLs or page text.
@@ -258,11 +250,13 @@ async def main(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--monitor-pid', type=int, required=True)
-    parser.add_argument('--port', type=int, required=True)
+    transport = parser.add_mutually_exclusive_group(required=True)
+    transport.add_argument('--port', type=int)
+    transport.add_argument('--puente', action='store_true')
     parser.add_argument('--interval', type=int, default=30)
     parser.add_argument('--output', type=Path, required=True)
     arguments = parser.parse_args()
-    if arguments.interval < 10 or not 1 <= arguments.port <= 65535:
+    if arguments.interval < 10 or (arguments.port is not None and not 1 <= arguments.port <= 65535):
         parser.error('Invalid interval or port')
     try:
         asyncio.run(main(arguments))

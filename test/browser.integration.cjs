@@ -10,11 +10,24 @@ const { execFileSync } = require('node:child_process');
 const { options, runMonitor, holdForUser } = require('../cita-regreso.cjs');
 const { launchSession, certificateOptions } = require('../lib/browser.cjs');
 const { createPortal, ANY_OFFICE } = require('../lib/portal.cjs');
+const { startObserver } = require('../lib/observer.cjs');
 const { captureTelegramScreenshot, captureTelegramScreenshotResult } = require('../lib/screenshot.cjs');
 
 const CONTACT = { phone: '600000001', email: 'synthetic@example.invalid' };
 const contactForm = '<h1>Datos de contacto para la cita</h1><form action="/reserve" method="post"><label for="txtTelefono">Teléfono</label><input id="txtTelefono" type="tel"><label for="emailUNO">Correo electrónico</label><input id="emailUNO" type="email"><label for="emailDOS">Confirmar correo electrónico</label><input id="emailDOS" type="email"><button>Continuar</button></form>';
-const observerSnapshot = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'watch_monitor.py'), 'utf8').match(/SNAPSHOT_JS = r'''([\s\S]*?)'''/)[1];
+const observerSnapshot = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'observer_snapshot.js'), 'utf8');
+
+function launchFixtureSession(t, mode, contextOptions) {
+  if (mode !== 'firefox-bidi') return launchSession(mode, contextOptions);
+  const artifacts = path.join(__dirname, '..', 'artifacts');
+  fs.mkdirSync(artifacts, { recursive: true });
+  const firefoxProfile = fs.mkdtempSync(path.join(artifacts, 'test-firefox-bidi-'));
+  t.after(() => {
+    assert.equal(path.dirname(fs.realpathSync(firefoxProfile)), fs.realpathSync(artifacts));
+    fs.rmSync(firefoxProfile, { recursive: true, force: true, maxRetries: 5 });
+  });
+  return launchSession(mode, contextOptions, { firefoxProfile });
+}
 
 async function fixture() {
   let final = 'available', reservations = 0, validations = 0, certificateLabel = ' Access   eIdentifier ', blocks = 0;
@@ -63,13 +76,23 @@ async function fixture() {
     setBlocks: value => { blocks = value; }, counts: () => ({ reservations, validations, cookies: [...cookies] }), close: () => new Promise(resolve => server.close(resolve)) };
 }
 
-for (const mode of ['firefox', 'chrome', 'seleniumbase']) {
-  test(`${mode}: full fixture flow stops before reservation and classifies pages`, { timeout: 180000 }, async () => {
+for (const mode of ['firefox', 'chrome', 'seleniumbase', 'firefox-bidi', 'camofox']) {
+  test(`${mode}: full fixture flow stops before reservation and classifies pages`, { timeout: 240000 }, async t => {
     const site = await fixture();
     let session;
     try {
-      session = await launchSession(mode);
+      session = await launchFixtureSession(t, mode);
       const portal = createPortal(session, { entry: site.entry, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE' } });
+      if (mode === 'firefox-bidi' || mode === 'camofox') {
+        site.setBlocks(1);
+        const rejected = await portal.open();
+        assert.equal(rejected.httpStatus, 429);
+        assert.equal(rejected.retryAfter, '1');
+      }
+      if (mode === 'camofox') {
+        assert.equal((await portal.open()).result, 'ok');
+        assert.equal(await session.page.evaluate(() => navigator.webdriver), false, 'camofox masks navigator.webdriver');
+      }
       for (const [final, expected] of [['available', 'posible disponibilidad'], ['unavailable', 'sin citas'], ['unknown', 'revisión'], ['expired', 'sesión caducada'], ['temporary', 'fallo temporal']]) {
         site.setFinal(final);
         assert.equal((await portal.open()).result, 'ok');
@@ -89,6 +112,7 @@ for (const mode of ['firefox', 'chrome', 'seleniumbase']) {
         assert.equal(site.counts().reservations, 0);
       }
       if (mode === 'seleniumbase') assert.equal(await session.solveChallenge(), true, 'bridge selects exact CDP target');
+      if (mode === 'camofox') assert.equal(await session.solveChallenge(), false, 'camofox hands off challenges for manual review');
       certPortal.hold();
       const before = site.counts();
       assert.equal((await certPortal.open()).reason, 'human_handoff');
@@ -105,6 +129,17 @@ for (const mode of ['firefox', 'chrome', 'seleniumbase']) {
       assert.deepEqual(await session.page.locator('form input').evaluateAll(inputs => inputs.map(input => input.value)), [CONTACT.phone, CONTACT.email, CONTACT.email]);
       assert.equal(await contactPortal.prefillContact(CONTACT), 'ready');
       assert.equal(site.counts().reservations, 0, 'filling never submits the form');
+      if (mode === 'camofox') {
+        const masked = await captureTelegramScreenshot(session.page, { secrets: [CONTACT.phone, CONTACT.email], origin: new URL(site.entry).origin });
+        assert.equal(masked?.subarray(0, 3).toString('hex'), 'ffd8ff', 'camofox captures masked Telegram JPEG');
+        const camofoxObserver = await startObserver(() => session.page, { portalOrigin: new URL(site.entry).origin });
+        try {
+          const meta = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'artifacts', `observer-${process.pid}.json`), 'utf8'));
+          const sample = await (await fetch(`http://127.0.0.1:${meta.port}/snapshot?capture=1`, { headers: { Authorization: `Bearer ${meta.token}` } })).json();
+          assert.equal(sample.state.candidate, true);
+          assert.equal(Buffer.from(sample.png, 'base64').subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+        } finally { await camofoxObserver.close(); }
+      }
 
       await session.page.goto(site.entry + 'contact');
       await session.page.locator('#txtTelefono').fill('MANUAL EDIT');
@@ -130,12 +165,21 @@ for (const mode of ['firefox', 'chrome', 'seleniumbase']) {
   });
 }
 
-test('contact handoff waits for manual navigation, fills once, and leaves submission to the user', { timeout: 60000 }, async () => {
+test('Firefox BiDi handoff keeps the page open for manual navigation and local observation', { timeout: 90000 }, async t => {
   const site = await fixture();
-  let session;
+  let session, observer;
   const controller = new AbortController();
   try {
-    session = await launchSession('chrome');
+    session = await launchFixtureSession(t, 'firefox-bidi');
+    observer = await startObserver(() => session.page, { portalOrigin: new URL(site.entry).origin });
+    const metadata = path.join(__dirname, '..', 'artifacts', `observer-${process.pid}.json`);
+    const { port, token } = JSON.parse(fs.readFileSync(metadata, 'utf8'));
+    const snapshotUrl = `http://127.0.0.1:${port}/snapshot`;
+    const snapshot = async capture => (await fetch(snapshotUrl + (capture ? '?capture=1' : ''), {
+      headers: { Authorization: `Bearer ${token}` },
+    })).json();
+    assert.equal((await fetch(snapshotUrl)).status, 404);
+    assert.deepEqual(await snapshot(true), {}, 'observer skips the initial non-portal tab');
     const portal = createPortal(session, { entry: site.entry, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE' } });
     await portal.open();
     assert.equal((await portal.checkOffice(ANY_OFFICE)).result, 'posible disponibilidad');
@@ -156,14 +200,22 @@ test('contact handoff waits for manual navigation, fills once, and leaves submis
       const observed = await session.page.evaluate(observerSnapshot);
       assert.equal(observed.candidate, true, 'observer recognizes contact-only availability too');
       assert.equal(JSON.stringify(observed).includes(CONTACT.email), false, 'observer flags never contain contact values');
-      await session.page.locator('#emailUNO').fill('manual@example.invalid');
+      const sample = await snapshot(true);
+      assert.equal(sample.state.candidate, true);
+      assert.equal(Buffer.from(sample.png, 'base64').subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+      const masked = await captureTelegramScreenshot(session.page, { secrets: [CONTACT.phone, CONTACT.email], origin: new URL(site.entry).origin });
+      assert.equal(masked?.subarray(0, 3).toString('hex'), 'ffd8ff');
+      await session.page.locator('#emailUNO').evaluate(input => {
+        input.value = 'manual@example.invalid';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
       await new Promise(resolve => setTimeout(resolve, 1200));
       assert.equal(await session.page.locator('#emailUNO').inputValue(), 'manual@example.invalid');
       await session.page.locator('#emailUNO').evaluate(el => el.parentNode.appendChild(el.cloneNode()));
       assert.equal((await session.page.evaluate(observerSnapshot)).candidate, false, 'ambiguous duplicate email is not a contact-form candidate');
       assert.equal(site.counts().reservations, 0);
     } finally { controller.abort(); await pending; }
-  } finally { if (session) await session.close(); await site.close(); }
+  } finally { if (observer) await observer.close(); if (session) await session.close(); await site.close(); }
 });
 
 test('Telegram screenshot captures a masked local browser view without submitting or changing values', { timeout: 60000 }, async () => {
@@ -189,38 +241,43 @@ test('Telegram screenshot captures a masked local browser view without submittin
   } finally { if (session) await session.close(); await site.close(); }
 });
 
-test('SeleniumBase CDP: encrypted PEM context presents a client certificate', { timeout: 180000 }, async () => {
-  fs.mkdirSync(path.join(__dirname, '..', 'artifacts'), { recursive: true });
-  const dir = fs.mkdtempSync(path.join(__dirname, '..', 'artifacts', 'mtls-'));
-  const cert = path.join(dir, 'cert.pem'), key = path.join(dir, 'key.pem'), pass = path.join(dir, 'pass.txt');
-  fs.writeFileSync(pass, 'synthetic-fixture-only');
-  const config = path.join(dir, 'openssl.cnf'); fs.writeFileSync(config, '');
-  const openssl = process.env.OPENSSL || 'C:/Strawberry/c/bin/openssl.exe';
-  execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-config', config, '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=synthetic-fixture', '-passout', 'pass:synthetic-fixture-only'], { stdio: 'ignore' });
-  let presented = false;
-  const server = https.createServer({ cert: fs.readFileSync(cert), key: fs.readFileSync(key), passphrase: 'synthetic-fixture-only', ca: fs.readFileSync(cert), requestCert: true, rejectUnauthorized: true }, (req, res) => {
-    presented = req.socket.authorized && req.socket.getPeerCertificate().subject?.CN === 'synthetic-fixture';
-    res.end('fixture');
+for (const mode of ['seleniumbase', 'firefox-bidi', 'camofox']) {
+  test(`${mode}: encrypted PEM context presents a client certificate`, { timeout: 240000 }, async t => {
+    fs.mkdirSync(path.join(__dirname, '..', 'artifacts'), { recursive: true });
+    const dir = fs.mkdtempSync(path.join(__dirname, '..', 'artifacts', 'mtls-'));
+    const cert = path.join(dir, 'cert.pem'), key = path.join(dir, 'key.pem'), pass = path.join(dir, 'pass.txt');
+    fs.writeFileSync(pass, 'synthetic-fixture-only');
+    const config = path.join(dir, 'openssl.cnf'); fs.writeFileSync(config, '');
+    const openssl = process.env.OPENSSL || 'C:/Strawberry/c/bin/openssl.exe';
+    execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-config', config, '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=synthetic-fixture', '-passout', 'pass:synthetic-fixture-only'], { stdio: 'ignore' });
+    let presented = false;
+    const server = https.createServer({ cert: fs.readFileSync(cert), key: fs.readFileSync(key), passphrase: 'synthetic-fixture-only', ca: fs.readFileSync(cert), requestCert: true, rejectUnauthorized: true }, (req, res) => {
+      presented = req.socket.authorized && req.socket.getPeerCertificate().subject?.CN === 'synthetic-fixture';
+      res.end('fixture');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    let session;
+    try {
+      const opts = certificateOptions({ CITA_CERT_PEM: cert, CITA_KEY_PEM: key, CITA_CERT_PASS_FILE: pass });
+      // Firefox bypasses the certificate proxy for literal loopback addresses.
+      // Playwright's local alias reaches the same fixture through the proxy.
+      const host = mode === 'firefox-bidi' || mode === 'camofox' ? 'local.playwright' : '127.0.0.1';
+      opts.clientCertificates[0].origin = `https://${host}:${server.address().port}`;
+      // The fixture has a self-signed SERVER certificate. Production never enables this.
+      opts.ignoreHTTPSErrors = true;
+      session = await launchFixtureSession(t, mode, opts);
+      await session.page.goto(opts.clientCertificates[0].origin);
+      assert.equal(presented, true);
+      assert.equal(await session.solveChallenge(), mode === 'seleniumbase');
+    } finally {
+      if (session) await session.close();
+      await new Promise(resolve => server.close(resolve));
+      // Remove only the exact synthetic files created by this test.
+      for (const file of [cert, key, pass, config]) fs.unlinkSync(file);
+      fs.rmdirSync(dir);
+    }
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  let session;
-  try {
-    const opts = certificateOptions({ CITA_CERT_PEM: cert, CITA_KEY_PEM: key, CITA_CERT_PASS_FILE: pass });
-    opts.clientCertificates[0].origin = `https://127.0.0.1:${server.address().port}`;
-    // The fixture has a self-signed SERVER certificate. Production never enables this.
-    opts.ignoreHTTPSErrors = true;
-    session = await launchSession('seleniumbase', opts);
-    await session.page.goto(opts.clientCertificates[0].origin);
-    assert.equal(presented, true);
-    assert.equal(await session.solveChallenge(), true, 'helper can address certificate-context tab');
-  } finally {
-    if (session) await session.close();
-    await new Promise(resolve => server.close(resolve));
-    // Remove only the exact synthetic files created by this test.
-    for (const file of [cert, key, pass, config]) fs.unlinkSync(file);
-    fs.rmdirSync(dir);
-  }
-});
+}
 
 test('rate-limit recovery retains actual browser cookies and stops before booking', { timeout: 60000 }, async () => {
   const site = await fixture();

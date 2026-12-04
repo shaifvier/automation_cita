@@ -4,9 +4,10 @@ const assert = require('node:assert/strict');
 const { classify, codeOf, intervalMs, retryAfterMs, backoffDelay, cooldownDelay, assertAction, safeRecord, redact } = require('../lib/core.cjs');
 const { options, runMonitor, readIdentity, officeQueue, holdForUser } = require('../cita-regreso.cjs');
 const { notification, notify } = require('../lib/notify.cjs');
-const { certificateOptions, helperEnvironment } = require('../lib/browser.cjs');
+const { certificateOptions, helperEnvironment, startCamofoxBridge } = require('../lib/browser.cjs');
 const { readContact, contactPlan } = require('../lib/contact.cjs');
 const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
 
 const fixtures = [
   ['available office', { text: 'Selecciona Oficina: Cita previa', selectionStage: true, choices: [{ label: 'Oficina', usable: true }] }, 'posible disponibilidad'],
@@ -61,6 +62,10 @@ test('metadata excludes bodies and secrets; redaction is case insensitive', () =
 });
 test('CLI defaults and invalid options', () => {
   assert.equal(options([]).browser, 'firefox'); assert.equal(options([]).interval, 120000);
+  const bidi = options(['--browser=firefox-bidi', '--cambio-navegador', '--observar']);
+  assert.equal(bidi.browser, 'firefox-bidi'); assert.equal(bidi.switchBrowser, true); assert.equal(bidi.observe, true);
+  const camofox = options(['--browser=camofox', '--cambio-navegador', '--observar']);
+  assert.equal(camofox.browser, 'camofox'); assert.equal(camofox.switchBrowser, true); assert.equal(camofox.observe, true);
   assert.equal(options(['--una-consulta']).maxChecks, 1);
   assert.equal(options(['--probar-telegram']).testTelegram, true);
   assert.equal(options([]).telegram, false); assert.equal(options(['--telegram']).telegram, true);
@@ -160,6 +165,84 @@ test('three recurring cycles respect interval and close browser', async () => {
   assert.deepEqual(await h.run(), { checks: 3, result: 'completado' });
   assert.deepEqual(h.waits, [120000, 120000]); assert.equal(h.result().closed, true);
   assert.equal(JSON.stringify(h.records).includes('PRIVATE'), false);
+});
+test('browser switching retains retry timing and checks, keeps the old session on failure, and stops at handoff', async () => {
+  const input = new PassThrough();
+  const waits = [], launches = [], closes = [], records = [];
+  const checks = ['rechazo', 'rechazo', 'rechazo', 'rechazo', 'posible disponibilidad'];
+  const certificate = { clientCertificates: [{}] };
+  const result = await runMonitor(options(['--browser=chrome', '--cambio-navegador', '--certificado', '--solo-cualquiera', '--max-consultas=6']), {
+    browserInput: input,
+    readIdentity: async () => ({}), readContact: () => null, certificateOptions: () => certificate,
+    launchSession: async (mode, contextOptions) => {
+      assert.equal(contextOptions, certificate);
+      launches.push(mode);
+      if (mode === 'firefox') throw new Error('test launch failure');
+      const page = new EventEmitter(), browser = new EventEmitter();
+      return { mode, page, browser, async close() { closes.push(mode); page.emit('close'); browser.emit('disconnected'); } };
+    },
+    createPortal: () => ({ alive: () => true, open: async () => ({ result: 'ok' }), offices: async () => ['Cualquier oficina'],
+      checkOffice: async () => ({ result: checks.shift(), httpStatus: 200 }) }),
+    sleep: async ms => {
+      waits.push(ms);
+      if (waits.length === 2) input.write('browser firefox\n');
+      if (waits.length === 3) input.write('browser firefox-bidi\n');
+      await new Promise(resolve => setImmediate(resolve));
+    },
+    notify: async () => {}, output: record => records.push(record),
+    holdForUser: async session => {
+      assert.equal(session.mode, 'firefox-bidi');
+      input.write('browser chrome\n');
+    },
+  });
+  assert.deepEqual(result, { checks: 5, result: 'posible disponibilidad' });
+  assert.deepEqual(waits, [120000, 120000, 900000, 1800000]);
+  assert.deepEqual(launches, ['chrome', 'firefox', 'firefox-bidi']);
+  assert.deepEqual(closes, ['chrome', 'firefox-bidi']);
+  assert.equal(records.find(record => record.reason === 'browser_switch_failed').browser, 'chrome');
+  assert.equal(records.find(record => record.result === 'navegador cambiado').browser, 'firefox-bidi');
+});
+test('browser switching works between seleniumbase and camofox with certificate options preserved', async () => {
+  const input = new PassThrough();
+  const launches = [], closes = [], records = [];
+  const checks = ['sin citas', 'sin citas', 'posible disponibilidad'];
+  const certificate = { clientCertificates: [{}] };
+  const result = await runMonitor(options(['--browser=seleniumbase', '--cambio-navegador', '--certificado', '--solo-cualquiera', '--max-consultas=4']), {
+    browserInput: input,
+    readIdentity: async () => ({}), readContact: () => null, certificateOptions: () => certificate,
+    launchSession: async (mode, contextOptions) => {
+      assert.equal(contextOptions, certificate);
+      launches.push(mode);
+      const page = new EventEmitter(), browser = new EventEmitter();
+      return { mode, page, browser, async close() { closes.push(mode); page.emit('close'); browser.emit('disconnected'); } };
+    },
+    createPortal: () => ({ alive: () => true, open: async () => ({ result: 'ok' }), offices: async () => ['Cualquier oficina'],
+      checkOffice: async () => ({ result: checks.shift(), httpStatus: 200 }) }),
+    sleep: async () => {
+      if (launches.length === 1) input.write('browser camofox\n');
+      else if (launches.length === 2) input.write('browser seleniumbase\n');
+      await new Promise(resolve => setImmediate(resolve));
+    },
+    notify: async () => {}, output: record => records.push(record),
+    holdForUser: async session => { assert.equal(session.mode, 'seleniumbase'); },
+  });
+  assert.deepEqual(result, { checks: 3, result: 'posible disponibilidad' });
+  assert.deepEqual(launches, ['seleniumbase', 'camofox', 'seleniumbase']);
+  assert.deepEqual(closes, ['seleniumbase', 'camofox', 'seleniumbase']);
+  assert.deepEqual(records.filter(r => r.result === 'navegador cambiado').map(r => r.browser), ['camofox', 'seleniumbase']);
+});
+test('camofox bridge rejects non-loopback or non-ws endpoints', async () => {
+  const script = require('node:path').join(__dirname, '..', 'artifacts', 'test-bad-camofox-endpoint.py');
+  const fs = require('node:fs');
+  fs.mkdirSync(require('node:path').dirname(script), { recursive: true });
+  fs.writeFileSync(script, 'import json\nprint(json.dumps({"event": "ready", "endpoint": "ws://192.0.2.1:9999/bad"}), flush=True)\n');
+  const bridge = startCamofoxBridge({ script, timeout: 5000 });
+  try {
+    await assert.rejects(bridge.ready, /inválido/i);
+  } finally {
+    await bridge.close();
+    fs.rmSync(script, { force: true });
+  }
 });
 test('potential availability stops immediately and hands off once', async () => {
   const h = harness([{ result: 'posible disponibilidad' }]);

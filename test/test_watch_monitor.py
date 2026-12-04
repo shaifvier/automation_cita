@@ -117,6 +117,22 @@ class ObserverTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(self.run_probe(directory, capture_fails=True), ('potential_availability', None, None))
 
+    def test_local_bridge_reuses_category_and_private_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            metadata = Path(directory) / 'observer.json'
+            metadata.write_text(json.dumps({'port': 12345, 'token': 'synthetic'}), encoding='utf-8')
+            evidence = Path(directory) / 'evidence.png'
+            sample = {'host': 'icp.administracionelectronica.gob.es', 'state': {'candidate': True},
+                      'png': base64.b64encode(b'synthetic-png-data').decode()}
+            with patch.object(watch.urllib.request, 'build_opener') as build_opener:
+                open_request = build_opener.return_value.open
+                open_request.return_value = io.BytesIO(json.dumps(sample).encode())
+                self.assertEqual(watch.observe_bridge(metadata, True, evidence), ('potential_availability', None, evidence.name))
+                request = open_request.call_args.args[0]
+                self.assertEqual(request.full_url, 'http://127.0.0.1:12345/snapshot?capture=1')
+                self.assertEqual(request.unredirected_hdrs['Authorization'], 'Bearer synthetic')
+            self.assertEqual(evidence.read_bytes(), b'synthetic-png-data')
+
 
 if __name__ == '__main__':
     unittest.main()

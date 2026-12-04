@@ -1,7 +1,8 @@
 # Monitor ICP+ — Autorización de regreso (Barcelona)
 
-Monitor de disponibilidad con Node.js + Playwright. Ofrece Firefox, Chrome normal
-y Chrome lanzado por SeleniumBase y conectado por CDP. **No reserva citas**:
+Monitor de disponibilidad con Node.js + Playwright. Ofrece Firefox de Playwright,
+Firefox instalado mediante WebDriver BiDi, CamoFox (Camoufox mediante servidor local),
+Chrome normal y Chrome de SeleniumBase mediante CDP. **No reserva citas**:
 se detiene ante una pantalla reconocible de selección de oficina/fecha/hora,
 emite un aviso de Windows y deja la ventana para que una persona continúe.
 Una pantalla desconocida produce un aviso de revisión distinto.
@@ -15,13 +16,15 @@ ausencia de citas ni un bloqueo por automatización. Véase
 
 ## Preparación (Windows, sesión de escritorio abierta)
 
-Requisitos: Node >=20.12, Python 3.12 y Google Chrome instalado.
+Requisitos: Node >=20.12 y Python 3.12. Para probar todos los perfiles instala
+Google Chrome y Mozilla Firefox.
 
 ```powershell
 npm ci
 npx playwright install firefox
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
+.\.venv\Scripts\python.exe -m camoufox fetch
 Copy-Item .env.example .env
 ```
 
@@ -69,6 +72,52 @@ Firefox sigue siendo el navegador predeterminado. `--browser=chrome` usa Chrome
 lanzado por Playwright; `--browser=seleniumbase` usa un perfil independiente y
 un helper de Python local. No se usa el perfil personal de Chrome.
 
+## Perfil de pruebas de Firefox BiDi
+
+`--browser=firefox-bidi` abre Firefox instalado en una ventana visible. Usa
+`profiles/firefox-bidi/` para consultas sin Cl@ve y `profiles/firefox-bidi-certificado/`
+para `--certificado`. Los perfiles se guardan localmente y están excluidos de Git.
+Para una instalación fuera de la ruta habitual, indica el ejecutable en `CITA_FIREFOX_EXE`.
+
+```powershell
+node --env-file=.env .\cita-regreso.cjs --browser=firefox-bidi --solo-cualquiera --cambio-navegador
+```
+
+Escribe `browser seleniumbase` en la consola del monitor para cambiar de perfil
+y `browser firefox-bidi` para volver. El cambio se aplica antes de la siguiente
+consulta programada. Conserva la oficina pendiente, el límite de consultas y las
+esperas de reintento, incluido `Retry-After`. Cada navegador usa las cookies de su
+propio perfil. Si falla el arranque, la siguiente consulta usa el navegador anterior.
+Durante una entrega manual, la ventana sigue disponible hasta que la cierres.
+Firefox BiDi deja los CAPTCHA para revisión manual.
+
+El icono de robot y las franjas en la barra de direcciones indican que Firefox
+está bajo control de WebDriver. El modo de SeleniumBase pertenece al perfil
+`seleniumbase` de Chromium. Para investigar una respuesta de ICP+, revisa
+`result`, `httpStatus` y `reason` en la consola del monitor.
+
+## Perfil CamoFox (servidor local stealth)
+
+`--browser=camofox` inicia Camoufox como servidor local de Playwright en `127.0.0.1`
+mediante `scripts/camofox_bridge.py` (en el entorno `.venv`) y conecta desde Node con
+el cliente compatible `playwright-core-camofox`. Mantiene el mismo flujo que
+`seleniumbase` (con o sin `--certificado`, `--solo-cualquiera`, `--telegram`,
+`--telegram-screenshot`, `--observar`, relleno de contacto y entrega manual).
+El proceso helper de Python no recibe variables `CITA_*`, identidad ni certificados.
+
+```powershell
+# Monitor con CamoFox y cambio de navegador en caliente:
+node --env-file=.env .\cita-regreso.cjs --browser=camofox --certificado --solo-cualquiera --cambio-navegador
+
+# Con observador local:
+node --env-file=.env .\cita-regreso.cjs --browser=camofox --certificado --solo-cualquiera --cambio-navegador --observar
+```
+
+Escribe `browser seleniumbase` en la consola del monitor para cambiar a SeleniumBase
+y `browser camofox` para volver. CamoFox deja los CAPTCHA para revisión manual y
+no modifica el funcionamiento del resto de perfiles (`firefox`, `firefox-bidi`,
+`chrome`, `seleniumbase`).
+
 ## Certificado
 
 `--certificado` conserva la configuración existente de PEM, clave privada
@@ -82,7 +131,11 @@ Se presentan únicamente a `https://pasarela-ident.clave.gob.es`. Los valores
 predeterminados son `cert.pem`, `key.pem` y `.p12pass` junto al script. No se
 importan certificados en Windows ni se cambian políticas de Chrome. Si falla
 Cl@ve, se solicita revisión; no se cambia automáticamente a la ruta sin Cl@ve.
-La validación TLS permanece activa en el monitor.
+En Firefox BiDi con `--certificado`, Playwright usa un proxy local que valida el
+servidor del origen del certificado. Para conectar con ese proxy, Playwright
+activa `acceptInsecureCerts` en la sesión, lo que también permite errores de TLS
+en otros sitios. El perfil Firefox BiDi sin certificado usa la validación normal
+del navegador.
 
 ## Avisos de Telegram al móvil
 
@@ -234,6 +287,13 @@ Git ignora esa carpeta. Las oficinas sin trámite se revisan cada diez rondas.
 npm test
 npm run test:browser
 .\.venv\Scripts\python.exe -m unittest discover -s test -p test_bridge.py
+.\.venv\Scripts\python.exe -m unittest discover -s test -p test_watch_monitor.py
+
+# Comparación local de Firefox de Playwright y Firefox instalado por BiDi:
+node .\scripts\research.cjs --firefox-local
+
+# Comprobación local de CamoFox en 127.0.0.1 (sin .env):
+node .\scripts\research.cjs --camofox-local
 
 # Comparación real: Firefox/Chrome/SeleniumBase, con y sin certificado.
 # Una consulta por combinación, secuencial y con >=120 s entre consultas:
@@ -243,9 +303,16 @@ node --env-file=.env .\scripts\research.cjs --repeticiones=1
 node --env-file=.env .\scripts\research.cjs --humo
 ```
 
-La comparación admite `--repeticiones=2` (predeterminado), limita el trabajo
+`--firefox-local` carga la misma página en `127.0.0.1` con perfiles temporales y
+emite una línea JSON por navegador con `navigator.webdriver`, agente de usuario,
+idioma, dimensiones de la ventana gráfica y escala de píxeles. Usa la instalación
+de Firefox configurada en `CITA_FIREFOX_EXE` cuando se indica. La prueba funciona
+sin `.env` y mide valores del navegador en una página local.
+
+La comparación real admite `--repeticiones=2` (predeterminado), limita el trabajo
 automático a 45 min entre consultas y se detiene tras cualquier entrega al
-usuario. No la ejecutes en paralelo con otro monitor. Compara manualmente el
+usuario. `--browser=firefox-bidi` selecciona solo el perfil de pruebas instalado.
+No la ejecutes en paralelo con otro monitor. Compara manualmente el
 mismo trámite, oficina, solicitante y autenticación en un Chrome normal, sin
 seleccionar ni reservar una cita.
 
@@ -256,9 +323,22 @@ prueba acepta el certificado de servidor autofirmado. Requiere OpenSSL en
 
 ## Observador de larga duracion (sin reiniciar el monitor)
 
-`watch_monitor.py` puede observar por CDP el Chrome de un monitor SeleniumBase ya
-abierto. Se le pasan el PID de Node y el puerto CDP de ese navegador. No navega,
-no rellena formularios, no cambia cookies ni realiza consultas al portal.
+Para Firefox BiDi o una prueba con cambios de navegador, arranca el monitor con
+`--observar`. El monitor imprime su PID y ofrece al observador local estados de
+la pestaña activa y capturas de posible disponibilidad. El observador sigue la
+pestaña del perfil activo aunque cambies de navegador.
+
+```powershell
+# En la consola del monitor
+node --env-file=.env .\cita-regreso.cjs --browser=firefox-bidi --solo-cualquiera --cambio-navegador --observar
+
+# En otra consola, sustituye PID_NODE por el PID que mostró el monitor
+.\.venv\Scripts\python.exe scripts/watch_monitor.py --monitor-pid PID_NODE --puente --output artifacts/overnight
+```
+
+Para conectar por CDP a un monitor SeleniumBase ya abierto, usa su PID y el
+puerto CDP del navegador. Ambos modos de observación son de solo lectura y
+muestrean la página que ya está abierta.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/watch_monitor.py --monitor-pid PID_NODE --port PUERTO_CDP --output artifacts/overnight
