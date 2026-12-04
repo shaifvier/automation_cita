@@ -9,7 +9,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { options, runMonitor, holdForUser } = require('../cita-regreso.cjs');
 const { launchSession, certificateOptions } = require('../lib/browser.cjs');
-const { createPortal, ANY_OFFICE } = require('../lib/portal.cjs');
+const { createPortal, PROCEDURE, ANY_OFFICE } = require('../lib/portal.cjs');
 const { startObserver } = require('../lib/observer.cjs');
 const { captureTelegramScreenshot, captureTelegramScreenshotResult } = require('../lib/screenshot.cjs');
 
@@ -46,11 +46,11 @@ async function fixture() {
     let body;
     switch (req.url) {
       case '/': body = `<label for="office">Selecciona Oficina:</label><select id="office"><option value="any">Cualquier oficina</option></select>
-        <label for="procedure">TRÁMITES POLICÍA NACIONAL</label><select id="procedure"><option value="regreso">AUTORIZACIÓN DE REGRESO</option></select>
+        <label for="procedure">TRÁMITES POLICÍA NACIONAL</label><select id="procedure"><option value="4010">${PROCEDURE}</option></select>
         <button onclick="location='/presentation'">Aceptar</button>`; break;
       case '/presentation': body = `<a href="/form">Presentación sin Cl@ve</a><a href="/clave">Presentación con Cl@ve</a>`; break;
       case '/clave': body = `<input type="button" value="${certificateLabel}" onclick="location='/form'">`; break;
-      case '/form': body = `<form action="/validated" method="post"><input id="txtIdCitado" required><input id="txtDesCitado" required><button id="btnEnviar">Aceptar</button></form>`; break;
+      case '/form': body = `<form action="/validated" method="post"><input id="txtIdCitado" required><input id="txtDesCitado" required><label for="txtPaisNac">País de nacionalidad</label><select id="txtPaisNac" name="txtPaisNac"><option value="0">Seleccionar ...</option><option value="301">COLOMBIA</option><option value="320">MEXICO</option></select><button id="btnEnviar">Aceptar</button></form>`; break;
       case '/validated': validations++; body = `<button onclick="location='/selection'">Solicitar Cita</button>`; break;
       case '/selection': {
         const view = finalSequence.length ? finalSequence.shift() : final;
@@ -82,7 +82,7 @@ for (const mode of ['firefox', 'chrome', 'seleniumbase', 'firefox-bidi', 'camofo
     let session;
     try {
       session = await launchFixtureSession(t, mode);
-      const portal = createPortal(session, { entry: site.entry, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE' } });
+      const portal = createPortal(session, { entry: site.entry, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE', nationality: 'MÉXICO' } });
       if (mode === 'firefox-bidi' || mode === 'camofox') {
         site.setBlocks(1);
         const rejected = await portal.open();
@@ -102,11 +102,19 @@ for (const mode of ['firefox', 'chrome', 'seleniumbase', 'firefox-bidi', 'camofo
         assert.equal(site.counts().reservations, 0);
       }
       assert.equal(site.counts().validations, 5);
+      if (mode === 'chrome') {
+        const badNationality = createPortal(session, { entry: site.entry, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE', nationality: 'PAIS INEXISTENTE' } });
+        assert.equal((await badNationality.open()).result, 'ok');
+        const stopped = await badNationality.checkOffice(ANY_OFFICE);
+        assert.equal(stopped.result, 'revisión');
+        assert.equal(stopped.reason, 'nationality_not_found');
+        assert.equal(site.counts().validations, 5);
+      }
       site.setFinal('available');
       let certPortal;
       for (const label of [' Access   eIdentifier ', 'Acceso DNIe / Certificado electrónico']) {
         site.setCertificateLabel(label);
-        certPortal = createPortal(session, { entry: site.entry, certificate: true, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE' } });
+        certPortal = createPortal(session, { entry: site.entry, certificate: true, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE', nationality: 'MÉXICO' } });
         assert.equal((await certPortal.open()).result, 'ok');
         assert.equal((await certPortal.checkOffice(ANY_OFFICE)).result, 'posible disponibilidad');
         assert.equal(site.counts().reservations, 0);
@@ -120,7 +128,7 @@ for (const mode of ['firefox', 'chrome', 'seleniumbase', 'firefox-bidi', 'camofo
       assert.deepEqual(site.counts(), before);
 
       site.setFinal('contact');
-      const contactPortal = createPortal(session, { entry: site.entry, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE' } });
+      const contactPortal = createPortal(session, { entry: site.entry, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE', nationality: 'MÉXICO' } });
       assert.equal((await contactPortal.open()).result, 'ok');
       assert.equal((await contactPortal.checkOffice(ANY_OFFICE)).result, 'posible disponibilidad');
       assert.equal(await contactPortal.prefillContact(CONTACT), 'stopped', 'contact writes require an availability handoff');
@@ -180,7 +188,7 @@ test('Firefox BiDi handoff keeps the page open for manual navigation and local o
     })).json();
     assert.equal((await fetch(snapshotUrl)).status, 404);
     assert.deepEqual(await snapshot(true), {}, 'observer skips the initial non-portal tab');
-    const portal = createPortal(session, { entry: site.entry, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE' } });
+    const portal = createPortal(session, { entry: site.entry, stepDelayMs: 0, sleep: async () => {}, identity: { nie: 'X0000000X', name: 'SYNTHETIC FIXTURE', nationality: 'MÉXICO' } });
     await portal.open();
     assert.equal((await portal.checkOffice(ANY_OFFICE)).result, 'posible disponibilidad');
     let statusReady;
@@ -286,7 +294,7 @@ test('rate-limit recovery retains actual browser cookies and stops before bookin
   const waits = [], notifications = [];
   try {
     const result = await runMonitor(options(['--browser=chrome', '--solo-cualquiera', '--max-consultas=4']), {
-      readIdentity: async () => ({ nie: 'X0000000X', name: 'SYNTHETIC FIXTURE' }),
+      readIdentity: async () => ({ nie: 'X0000000X', name: 'SYNTHETIC FIXTURE', nationality: 'MÉXICO' }),
       launchSession: async mode => {
         launches++;
         const session = await launchSession(mode);
@@ -315,7 +323,7 @@ test('an expired check after cooldown restarts the request with cookies intact',
   const waits = [], notices = [], records = [];
   try {
     const result = await runMonitor(options(['--browser=chrome', '--solo-cualquiera', '--max-consultas=5']), {
-      readIdentity: async () => ({ nie: 'X0000000X', name: 'SYNTHETIC FIXTURE' }),
+      readIdentity: async () => ({ nie: 'X0000000X', name: 'SYNTHETIC FIXTURE', nationality: 'MÉXICO' }),
       launchSession: async mode => {
         launches++;
         const session = await launchSession(mode);

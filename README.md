@@ -1,4 +1,4 @@
-# Monitor ICP+ — Autorización de regreso (Barcelona)
+# Monitor ICP+ — Toma de huellas / TIE (Barcelona)
 
 Monitor de disponibilidad con Node.js + Playwright. Ofrece Firefox de Playwright,
 Firefox instalado mediante WebDriver BiDi, CamoFox (Camoufox mediante servidor local),
@@ -28,7 +28,8 @@ python -m venv .venv
 Copy-Item .env.example .env
 ```
 
-Edita **solo `.env`**, que Git ignora. Sustituye `CITA_NIE` y `CITA_NOMBRE`.
+Edita **solo `.env`**, que Git ignora. Sustituye `CITA_NIE`, `CITA_NOMBRE` y
+`CITA_NACIONALIDAD` (país de nacionalidad del desplegable de ICP+).
 Para `CITA_PYTHON`, usa la ruta a `.venv/Scripts/python.exe` de tu clon.
 No publiques ese archivo ni pegues datos privados en issues o conversaciones.
 

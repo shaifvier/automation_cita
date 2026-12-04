@@ -37,16 +37,20 @@ function options(args = process.argv.slice(2)) {
 async function readIdentity(env = process.env) {
   let nie = (env.CITA_NIE || '').trim().toUpperCase();
   let name = (env.CITA_NOMBRE || '').trim().toUpperCase();
-  if (!nie || !name) {
+  let nationality = (env.CITA_NACIONALIDAD || '').trim().toUpperCase();
+  if (!nie || !name || !nationality) {
     if (!process.stdin.isTTY) throw new Error('Configura los datos en .env; consulta .env.example.');
     const input = createInterface({ input: process.stdin, output: process.stdout });
     try {
       if (!nie) nie = (await input.question('NIE (entrada local): ')).trim().toUpperCase();
       if (!name) name = (await input.question('Nombre y apellidos (entrada local): ')).trim().toUpperCase();
+      if (!nationality) nationality = (await input.question('País de nacionalidad (entrada local): ')).trim().toUpperCase();
     } finally { input.close(); }
   }
-  if (!/^[XYZ]\d{7}[A-Z]$/.test(nie) || !name || /REEMPLAZAR/.test(name)) throw new Error('Sustituye los marcadores de .env por datos válidos.');
-  return { nie, name };
+  if (!/^[XYZ]\d{7}[A-Z]$/.test(nie) || !name || /REEMPLAZAR/.test(name) || !nationality || /REEMPLAZAR/.test(nationality)) {
+    throw new Error('Sustituye los marcadores de .env por datos válidos.');
+  }
+  return { nie, name, nationality };
 }
 
 async function holdForUser(session, portal, kind, office, {
@@ -117,7 +121,7 @@ function officeQueue(offices, opts, excluded, round) {
 async function runMonitor(opts, dependencies = {}) {
   const identity = opts.diagnostic ? {} : await (dependencies.readIdentity || readIdentity)();
   const contact = opts.diagnostic ? null : (dependencies.readContact || readContact)();
-  const secrets = [identity.nie, identity.name, contact?.phone, contact?.email, ...(identity.name || '').split(/\s+/)].filter(s => s && s.length > 2);
+  const secrets = [identity.nie, identity.name, identity.nationality, contact?.phone, contact?.email, ...(identity.name || '').split(/\s+/)].filter(s => s && s.length > 2);
   const now = dependencies.now || Date.now;
   const random = dependencies.random || Math.random;
   const sendNotification = dependencies.notify || ((kind, office, details) => (dependencies.notifyAll || notifyAll)(kind, office, details, {
@@ -157,7 +161,7 @@ async function runMonitor(opts, dependencies = {}) {
   const preparePortal = current => (dependencies.createPortal || createPortal)(current, { diagnostic: opts.diagnostic,
     certificate: opts.certificate, identity, sleep, random, onNavigation: opts.trace ? report : undefined });
   let portal, input, observer, requestedBrowser;
-  const cachePath = path.join(__dirname, 'artifacts', 'sin-tramite.json');
+  const cachePath = path.join(__dirname, 'artifacts', 'sin-tramite-toma-de-huellas.json');
   const excluded = new Set();
   if (!opts.once && !opts.diagnostic) {
     try {

@@ -91,7 +91,11 @@ test('CLI defaults and invalid options', () => {
   assert.throws(() => options(['--unknown'])); assert.throws(() => options(['--browser'])); assert.throws(() => options(['--pausa=']));
 });
 test('placeholders and certificate errors never echo input', async () => {
-  await assert.rejects(readIdentity({ CITA_NIE: 'REEMPLAZAR_NIE', CITA_NOMBRE: 'REEMPLAZAR' }), /marcadores/);
+  await assert.rejects(readIdentity({ CITA_NIE: 'REEMPLAZAR_NIE', CITA_NOMBRE: 'REEMPLAZAR', CITA_NACIONALIDAD: 'REEMPLAZAR_PAIS_NACIONALIDAD' }), /marcadores/);
+  await assert.rejects(readIdentity({ CITA_NIE: 'X0000000X', CITA_NOMBRE: 'SYNTHETIC NAME', CITA_NACIONALIDAD: 'REEMPLAZAR_PAIS_NACIONALIDAD' }), /marcadores/);
+  assert.deepEqual(await readIdentity({ CITA_NIE: 'x0000000x', CITA_NOMBRE: 'Synthetic Name', CITA_NACIONALIDAD: 'méxico' }), {
+    nie: 'X0000000X', name: 'SYNTHETIC NAME', nationality: 'MÉXICO',
+  });
   assert.throws(() => certificateOptions({ CITA_KEY_PEM: 'PRIVATE-PATH' }), error => !error.message.includes('PRIVATE-PATH'));
 });
 
@@ -385,7 +389,7 @@ test('browser closes if portal setup fails; exception details are hidden', async
 });
 
 test('helper environment excludes applicant variables case-insensitively', () => {
-  assert.deepEqual(helperEnvironment({ PATH: 'synthetic-path', CITA_NIE: 'PRIVATE', cita_nombre: 'PRIVATE', CiTa_CERT_PASS_FILE: 'PRIVATE', CITA_TELEFONO: 'PRIVATE', cita_email: 'PRIVATE', CITA_TELEGRAM_TOKEN: 'PRIVATE', CITA_TELEGRAM_CHAT_ID: 'PRIVATE' }), { PATH: 'synthetic-path' });
+  assert.deepEqual(helperEnvironment({ PATH: 'synthetic-path', CITA_NIE: 'PRIVATE', cita_nombre: 'PRIVATE', CITA_NACIONALIDAD: 'PRIVATE', CiTa_CERT_PASS_FILE: 'PRIVATE', CITA_TELEFONO: 'PRIVATE', cita_email: 'PRIVATE', CITA_TELEGRAM_TOKEN: 'PRIVATE', CITA_TELEGRAM_CHAT_ID: 'PRIVATE' }), { PATH: 'synthetic-path' });
 });
 
 test('research deadline stops before a Retry-After exceeding the remaining budget', async () => {
