@@ -294,7 +294,7 @@ test('rate-limit recovery retains actual browser cookies and stops before bookin
         return session;
       },
       createPortal: (session, opts) => createPortal(session, { ...opts, entry: site.entry, stepDelayMs: 0, sleep: async () => {} }),
-      now: () => clock, sleep: async ms => { waits.push(ms); clock += ms; },
+      now: () => clock, random: () => 0, sleep: async ms => { waits.push(ms); clock += ms; },
       output: () => {}, notify: async kind => notifications.push(kind),
     });
     assert.equal(result.checks, 4);
@@ -323,7 +323,7 @@ test('an expired check after cooldown restarts the request with cookies intact',
         return session;
       },
       createPortal: (session, opts) => createPortal(session, { ...opts, entry: site.entry, stepDelayMs: 0, sleep: async () => {} }),
-      now: () => clock, sleep: async ms => { waits.push(ms); clock += ms; },
+      now: () => clock, random: () => 0, sleep: async ms => { waits.push(ms); clock += ms; },
       output: record => records.push(record), notify: async kind => notices.push(kind),
     });
     assert.equal(result.checks, 5);

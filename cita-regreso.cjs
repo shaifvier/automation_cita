@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createInterface } = require('node:readline/promises');
 const { setTimeout: pause } = require('node:timers/promises');
-const { intervalMs, retryAfterMs, backoffDelay, cooldownDelay, safeRecord, redact } = require('./lib/core.cjs');
+const { intervalMs, retryAfterMs, backoffDelay, cooldownDelay, jitterMs, safeRecord, redact } = require('./lib/core.cjs');
 const { BROWSER_MODES, certificateOptions, launchSession } = require('./lib/browser.cjs');
 const { createPortal, ANY_OFFICE } = require('./lib/portal.cjs');
 const { notifyAll } = require('./lib/notify.cjs');
@@ -119,6 +119,7 @@ async function runMonitor(opts, dependencies = {}) {
   const contact = opts.diagnostic ? null : (dependencies.readContact || readContact)();
   const secrets = [identity.nie, identity.name, contact?.phone, contact?.email, ...(identity.name || '').split(/\s+/)].filter(s => s && s.length > 2);
   const now = dependencies.now || Date.now;
+  const random = dependencies.random || Math.random;
   const sendNotification = dependencies.notify || ((kind, office, details) => (dependencies.notifyAll || notifyAll)(kind, office, details, {
     enableTelegram: opts.telegram,
     ...(opts.telegramScreenshot ? { screenshot: () => captureTelegramScreenshotResult(session.page, { secrets }) } : {}),
@@ -154,7 +155,7 @@ async function runMonitor(opts, dependencies = {}) {
     }
   });
   const preparePortal = current => (dependencies.createPortal || createPortal)(current, { diagnostic: opts.diagnostic,
-    certificate: opts.certificate, identity, sleep, onNavigation: opts.trace ? report : undefined });
+    certificate: opts.certificate, identity, sleep, random, onNavigation: opts.trace ? report : undefined });
   let portal, input, observer, requestedBrowser;
   const cachePath = path.join(__dirname, 'artifacts', 'sin-tramite.json');
   const excluded = new Set();
@@ -235,7 +236,7 @@ async function runMonitor(opts, dependencies = {}) {
         if (state.httpStatus === 429 && failures === 0) interval = Math.min(Math.max(interval, 85_000) + 10_000, Math.max(opts.interval, 150_000));
         const retryAfter = retryAfterMs(state.retryAfter, now());
         failures++;
-        delay = failures >= 3 ? cooldownDelay(failures - 3, interval, retryAfter) : backoffDelay(failures - 1, interval, retryAfter);
+        delay = jitterMs(failures >= 3 ? cooldownDelay(failures - 3, interval, retryAfter) : backoffDelay(failures - 1, interval, retryAfter), { random });
         cleanStreak = 0;
         state = { ...state, waitSeconds: Math.ceil(delay / 1000), retryAt: new Date(now() + delay).toISOString() };
       }
@@ -243,7 +244,7 @@ async function runMonitor(opts, dependencies = {}) {
       let restartSession = false;
       if (expired) {
         cleanStreak = 0;
-        const restartDelay = Math.max(interval, retryAfterMs(state.retryAfter, now()));
+        const restartDelay = jitterMs(Math.max(interval, retryAfterMs(state.retryAfter, now())), { random });
         restartSession = sessionRestarts < 2 && checks < opts.maxChecks && (!opts.deadline || now() + restartDelay < opts.deadline);
         if (restartSession) {
           sessionRestarts++;
@@ -284,7 +285,7 @@ async function runMonitor(opts, dependencies = {}) {
         failures = 0;
         sessionRestarts = 0;
         if (++cleanStreak >= 10) { interval = Math.max(opts.interval, interval - 5000); cleanStreak = 0; }
-        delay = interval;
+        delay = jitterMs(interval, { random });
         queue.shift();
         if (!opts.once && !opts.diagnostic && label !== ANY_OFFICE) {
           if (state.result === 'sin trámite') excluded.add(label);

@@ -230,6 +230,9 @@ y [enlaces privados de bots](https://core.telegram.org/bots/features#deep-linkin
 
 - Pausa predeterminada de **120 s** entre consultas completadas; mínimo de 85 s,
   incluso al cambiar de ronda u oficina. `--pausa=SEGUNDOS` permite aumentarla.
+  Cada espera entre consultas añade una variación aleatoria positiva (hasta +20 %,
+  máximo +60 s) sin bajar nunca del mínimo ni de `Retry-After`; las pausas entre
+  pasos dentro de una consulta también varían aleatoriamente (±30 %).
 - El mensaje concreto de ICP+ "Se ha producido un error en el sistema, por favor
   inténtelo de nuevo" se trata como fallo temporal aunque devuelva HTTP 200.
   Los errores de validación desconocidos siguen requiriendo revisión.

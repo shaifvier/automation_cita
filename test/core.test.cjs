@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { classify, codeOf, intervalMs, retryAfterMs, backoffDelay, cooldownDelay, assertAction, safeRecord, redact } = require('../lib/core.cjs');
+const { classify, codeOf, intervalMs, retryAfterMs, backoffDelay, cooldownDelay, jitterMs, stepJitterMs, assertAction, safeRecord, redact } = require('../lib/core.cjs');
 const { options, runMonitor, readIdentity, officeQueue, holdForUser } = require('../cita-regreso.cjs');
 const { notification, notify } = require('../lib/notify.cjs');
 const { certificateOptions, helperEnvironment, startCamofoxBridge } = require('../lib/browser.cjs');
@@ -49,6 +49,22 @@ test('interval validation and Retry-After', () => {
   assert.equal(retryAfterMs('invalid'), 0);
   assert.equal(backoffDelay(0, 120000, 600000), 600000);
   assert.equal(backoffDelay(3, 120000), 300000);
+});
+test('pause jitter adds bounded positive spread for polling and symmetric spread for steps', () => {
+  assert.equal(jitterMs(0, { random: () => 1 }), 0);
+  assert.equal(jitterMs(120000, { random: () => 0 }), 120000);
+  assert.equal(jitterMs(120000, { random: () => 0.5 }), 132000);
+  assert.equal(jitterMs(120000, { random: () => 1 }), 144000);
+  assert.equal(jitterMs(85000, { random: () => 0 }), 85000);
+  assert.equal(jitterMs(85000, { random: () => 1 }), 102000);
+  assert.equal(jitterMs(900000, { random: () => 1 }), 960000);
+  assert.equal(jitterMs(3600000, { random: () => 1 }), 3660000);
+  assert.equal(stepJitterMs(0, () => 1), 0);
+  assert.equal(stepJitterMs(3000, () => 0), 2100);
+  assert.equal(stepJitterMs(3000, () => 0.5), 3000);
+  assert.equal(stepJitterMs(3000, () => 1), 3900);
+  assert.equal(stepJitterMs(1500, () => 0), 1050);
+  assert.equal(stepJitterMs(1500, () => 1), 1950);
 });
 test('booking and handoff stages allow no actions', () => {
   assert.doesNotThrow(() => assertAction('request', 'request-availability'));
@@ -153,7 +169,7 @@ function harness(states, opts = {}) {
     run: () => runMonitor({ ...options(['--solo-cualquiera', '--max-consultas=3']), ...opts }, {
       readIdentity: async () => { reads++; return { nie: 'X0000000X', name: 'PRIVATE NAME' }; },
       launchSession: async () => { launches++; return { page, browser, close: async () => { closed = true; } }; },
-      readContact: () => null, createPortal: () => portal, now: () => clock,
+      readContact: () => null, createPortal: () => portal, now: () => clock, random: opts.random || (() => 0),
       sleep: async ms => { waits.push(ms); clock += ms; if (opts.interruptCooldown && ms >= 900000) process.emit('SIGINT'); if (opts.closeDuringCooldown && ms >= 900000) page.emit('close'); },
       notify: async (kind, office, details) => { notifications.push({ kind, office, ...details }); if (opts.failNotifications) throw new Error('synthetic failure'); },
       output: record => records.push(record),
@@ -189,6 +205,7 @@ test('browser switching retains retry timing and checks, keeps the old session o
       if (waits.length === 3) input.write('browser firefox-bidi\n');
       await new Promise(resolve => setImmediate(resolve));
     },
+    random: () => 0,
     notify: async () => {}, output: record => records.push(record),
     holdForUser: async session => {
       assert.equal(session.mode, 'firefox-bidi');
@@ -429,4 +446,26 @@ test('expiry restart respects Retry-After and bounded-run limits', async () => {
   const single = harness([{ result: 'sesión caducada' }], { maxChecks: 1, once: true });
   await single.run(); assert.deepEqual(single.waits, []); assert.equal(single.result().held, 1);
   assert.equal(single.records[0].reason, 'session_restart_bound');
+});
+
+test('monitor applies jitter to polling, cooldown and expired-session waits and reports matching retryAt', async () => {
+  const rolls = [0.5, 0.25, 1, 0.5, 0.75];
+  const h = harness([
+    { result: 'sin citas' },
+    { result: 'rechazo', httpStatus: 429 },
+    { result: 'rechazo', httpStatus: 429 },
+    { result: 'rechazo', httpStatus: 429 },
+    { result: 'sesión caducada' },
+    { result: 'sin citas' },
+  ], { maxChecks: 6, random: () => rolls.shift() ?? 0 });
+  assert.equal((await h.run()).result, 'completado');
+  // 120000 + 0.5*24000 = 132000; 130000 + 0.25*26000 = 136500; 130000 + 1*26000 = 156000;
+  // cooldown 900000 + 0.5*60000 = 930000; expired 130000 + 0.75*26000 = 149500
+  assert.deepEqual(h.waits, [132000, 136500, 156000, 930000, 149500]);
+  const cooldown = h.records.find(r => r.result === 'enfriamiento');
+  assert.equal(cooldown.waitSeconds, 930);
+  assert.equal(Date.parse(cooldown.retryAt) - Date.parse(cooldown.time), 930000);
+  const expired = h.records.find(r => r.result === 'sesión caducada');
+  assert.equal(expired.waitSeconds, 150);
+  assert.equal(Date.parse(expired.retryAt) - Date.parse(expired.time), 149500);
 });
